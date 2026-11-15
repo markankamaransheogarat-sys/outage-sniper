@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 live_battle_scan.py: Executes a full live harvest + 7-layer Double-Tap + Multi-Geo (RU+EU)
-scan across ~400 commercial crypto exchangers, e-commerce stores, and payment gateways,
-saving results to SQLite (`sniper.db`) and Markdown dossiers.
+scan across ~3,000 commercial crypto exchangers, e-commerce stores (InSales/Bitrix/WooCommerce/Tilda),
+online schools (GetCourse), and payment gateways, saving results to SQLite (`sniper.db`) and Markdown dossiers.
 """
 
 from __future__ import annotations
@@ -11,13 +11,9 @@ import datetime as dt
 import json
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional
 
-from harvester import (
-    CURATED_COMMERCIAL_TARGETS,
-    harvest_bestchange_targets,
-    harvest_emon_targets,
-)
+from harvester import harvest_all_commercial_targets
 from outage_sniper import (
     BASE_DIR,
     OutageSniperDB,
@@ -32,26 +28,37 @@ def generate_markdown_report(
     meta_by_domain: Dict[str, Dict[str, str]],
     total_scanned: int,
     total_with_tg: int,
+    total_with_contacts: int,
     elapsed_sec: float,
     output_path: Path,
+    source_stats: Optional[Dict[str, int]] = None,
 ) -> None:
     now_str = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)).strftime(
         "%Y-%m-%d %H:%M:%S МСК"
     )
+    st = source_stats or {}
+    src_line = (
+        f"E-Mon (`{st.get('e_mon', 0)}`) + Pro-Obmen (`{st.get('pro_obmen', 0)}`) + "
+        f"Kurs.Expert (`{st.get('kurs_expert', 0)}`) + RapidDNS E-Com/GetCourse (`{st.get('rapiddns', 0)}`) + "
+        f"URLScan Tech-Stack (`{st.get('urlscan', 0)}`) + BestChange/Curated"
+        if st
+        else "7 источников"
+    )
     lines = [
-        "# 🎯 Real-Time B2B Outage Lead Sniper — Боевой Отчёт",
+        "# 🎯 Real-Time B2B Outage Lead Sniper — Масштабный Боевой Отчёт",
         "",
         f"- **Время сканирования:** `{now_str}`",
-        f"- **Проверено коммерческих мишеней (7-Layer + Double-Tap + Multi-Geo РФ/ЕС):** `{total_scanned}` ({elapsed_sec:.1f} сек)",
+        f"- **Всего проверено коммерческих сайтов (7-Layer + Double-Tap + Multi-Geo РФ/ЕС):** **`{total_scanned}`** ({elapsed_sec:.1f} сек)",
+        f"- **Источники выборки:** {src_line}",
         f"- **Подтверждено реальных аварий / критических сбоев прямо сейчас:** **`{len(outages)}`**",
         f"- **Защищено от ложных срабатываний DDoS-Guard/Qrator:** `100%` (через кросс-проверку узлов `ru1`/`ru2`/`de4`/`nl1` на `check-host.net`)",
-        f"- **Извлечено и закэшировано прямых контактов в SQLite (`sniper.db`):** **`{total_with_tg}`** доменов с прямым Telegram `@username`",
+        f"- **Извлечено и закэшировано в SQLite (`sniper.db`):** **`{total_with_tg}`** сайтов с прямым Telegram `@username` (**`{total_with_contacts}`** всего с прямыми контактами TG/Email/Tel)",
         "",
         "---",
         "",
         "## 📊 Сводная таблица горячих B2B-лидов (в момент падения)",
         "",
-        "| # | Домен | Резерв / Вертикаль | Код аварии | Диагноз | Прямой Telegram / Email | EV Score |",
+        "| # | Домен | Резерв / Вертикаль | Код аварии | Диагноз | Прямой Telegram / Контакты | EV Score |",
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
 
@@ -64,7 +71,8 @@ def generate_markdown_report(
             ", ".join(f"`{t}`" for t in r.tg_contacts[:3]) if r.tg_contacts else "—"
         )
         em_str = ", ".join(f"`{e}`" for e in r.emails[:2]) if r.emails else ""
-        contact_cell = f"{tg_str} {em_str}".strip()
+        ph_str = ", ".join(f"`{p}`" for p in r.phones[:1]) if r.phones else ""
+        contact_cell = " ".join(x for x in (tg_str, em_str, ph_str) if x).strip()
         short_diag = r.fault_summary[:100] + (
             "..." if len(r.fault_summary) > 100 else ""
         )
@@ -82,7 +90,7 @@ def generate_markdown_report(
         ]
     )
 
-    top_with_pitch = [r for r in outages if r.tg_contacts or r.emails][:30]
+    top_with_pitch = [r for r in outages if r.tg_contacts or r.emails or r.phones][:40]
     for idx, r in enumerate(top_with_pitch, 1):
         bc = meta_by_domain.get(r.domain, {})
         res_usd = bc.get("reserve_usd", "N/A")
@@ -92,13 +100,14 @@ def generate_markdown_report(
             or "Нет TG"
         )
         em_list = ", ".join(r.emails[:3]) or "Нет Email"
+        ph_list = ", ".join(r.phones[:2]) or "—"
         lines.extend(
             [
                 f"### {idx}. `{r.domain}` ({bc_name}) — EV Score: `{r.ev_score}/100`",
-                f"- **Резерв / Статус в агрегаторе:** `{res_usd}` (`{bc.get('bc_status', r.vertical)}`)",
+                f"- **Резерв / Вертикаль:** `{res_usd}` (`{bc.get('bc_status', r.vertical)}`)",
                 f"- **Код сбоя:** `{r.fault_code}` (HTTP `{r.http_status}`, IP `{r.ip_address or 'N/A'}`, SSL days left: `{r.ssl_days_left if r.ssl_days_left is not None else 'N/A'}`)",
                 f"- **Прямой Telegram для связи:** {tg_links}",
-                f"- **Email:** `{em_list}`",
+                f"- **Email / Телефон:** `{em_list}` | `{ph_list}`",
                 "",
                 "```text",
                 r.pitch_message,
@@ -114,6 +123,10 @@ def generate_vault_report(
     db: OutageSniperDB, meta_by_domain: Dict[str, Dict[str, str]], output_path: Path
 ) -> None:
     with db._connect() as conn:
+        total_targets = conn.execute("SELECT COUNT(*) FROM targets").fetchone()[0]
+        total_contacts = conn.execute(
+            "SELECT COUNT(*) FROM targets WHERE tg_contacts != '[]' OR emails != '[]' OR phones != '[]'"
+        ).fetchone()[0]
         rows = conn.execute(
             "SELECT * FROM targets WHERE tg_contacts != '[]' ORDER BY ssl_days_left ASC NULLS LAST, domain ASC"
         ).fetchall()
@@ -121,14 +134,17 @@ def generate_vault_report(
     lines = [
         "# 🔐 Pre-Outage Contact & Tech-Stack Vault (`sniper.db`)",
         "",
-        f"Всего коммерческих доменов с заранее извлечёнными прямыми Telegram-контактами: **`{len(rows)}`**.",
-        "Когда любой из этих сайтов упадёт в `502 Bad Gateway` или `SSL_EXPIRED` (и его страница контактов перестанет открываться), радар мгновенно достанет сохранённый `@username` админа из этой базы.",
+        f"- **Всего коммерческих сайтов в базе радара:** **`{total_targets}`**",
+        f"- **Сайтов с заранее извлечёнными контактами (TG / Email / Телефон):** **`{total_contacts}`**",
+        f"- **Сайтов с прямыми Telegram `@username` админов/саппорта:** **`{len(rows)}`**",
         "",
-        "| # | Домен | Резерв / Вертикаль | Статус | Остаток SSL (дн.) | Telegram ЛПР / Саппорта | Платёжки / Пиксели |",
+        "Когда любой из этих сайтов упадёт в `502 Bad Gateway`, `Cloudflare 521/522` или `SSL_EXPIRED` (и его страница контактов перестанет открываться), радар мгновенно достанет сохранённый `@username` админа из этой базы.",
+        "",
+        "| # | Домен | Резерв / Вертикаль | Статус | Остаток SSL (дн.) | Telegram ЛПР / Саппорта | Платёжки / Пиксели / CMS |",
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
 
-    for idx, r in enumerate(rows[:150], 1):
+    for idx, r in enumerate(rows[:300], 1):
         dom = r["domain"]
         bc = meta_by_domain.get(dom, {})
         res_usd = bc.get("reserve_usd") or r["vertical"]
@@ -139,7 +155,8 @@ def generate_vault_report(
         tgs = ", ".join(f"`{t}`" for t in json.loads(r["tg_contacts"] or "[]")[:3])
         pgs = json.loads(r["payment_gateways"] or "[]")
         pxs = json.loads(r["ad_pixels"] or "[]")
-        stack_str = ", ".join(pgs + pxs) or "—"
+        cms = json.loads(r["cms_stack"] or "[]")
+        stack_str = ", ".join(pgs + cms + pxs) or "—"
         lines.append(
             f"| {idx} | `{dom}` | {res_usd} | `{state}` | {ssl_d} | {tgs} | {stack_str} |"
         )
@@ -152,22 +169,12 @@ def main() -> None:
     db = OutageSniperDB()
 
     print(
-        "[1/4] Harvesting E-Mon.cc (340+ direct exchangers) + BestChange + existing SQLite vault..."
+        "[1/4] Harvesting 7 commercial sources (E-Mon, Pro-Obmen, Kurs.Expert, BestChange, RapidDNS, URLScan, Curated)..."
     )
-    emon_items = harvest_emon_targets()
-    bc_items = harvest_bestchange_targets(
-        max_targets=35, prioritize_down=True, workers=6
-    )
-    print(
-        f"      E-Mon: {len(emon_items)} domains | BestChange new: {len(bc_items)} domains."
-    )
+    target_tuples, meta_by_domain, slug_map, stats = harvest_all_commercial_targets()
 
-    meta_by_domain: Dict[str, Dict[str, str]] = {}
-    slug_map: Dict[str, str] = {}
-    target_tuples: List[Tuple[str, str]] = []
-    seen = set()
-
-    # Load existing domains from DB first so we don't lose anything resolved earlier
+    # Merge any existing domains from SQLite so nothing previously tracked is dropped
+    seen = {dom for dom, _ in target_tuples}
     with db._connect() as conn:
         for row in conn.execute("SELECT domain, vertical FROM targets").fetchall():
             dom = normalize_domain(row["domain"])
@@ -175,21 +182,7 @@ def main() -> None:
                 seen.add(dom)
                 target_tuples.append((dom, row["vertical"]))
 
-    for item in bc_items + emon_items:
-        dom = normalize_domain(item["domain"])
-        if not dom:
-            continue
-        meta_by_domain[dom] = item
-        slug_map[dom] = item.get("slug", "")
-        if dom not in seen:
-            seen.add(dom)
-            target_tuples.append((dom, "crypto_exchanger"))
-
-    for raw_dom, vert in CURATED_COMMERCIAL_TARGETS:
-        dom = normalize_domain(raw_dom)
-        if dom and dom not in seen:
-            seen.add(dom)
-            target_tuples.append((dom, vert))
+    print(f"      Harvested {len(target_tuples)} unique commercial domains: {stats}")
 
     db.upsert_targets(target_tuples)
     print(
@@ -198,15 +191,19 @@ def main() -> None:
     outages = run_double_tap_scan(
         db=db,
         targets=target_tuples,
-        workers=35,
+        workers=80,
         double_tap_delay=1.0,
         slug_map=slug_map,
+        max_checkhost_verifications=28,
     )
 
     elapsed = time.monotonic() - t0
     with db._connect() as conn:
         total_with_tg = conn.execute(
             "SELECT COUNT(*) FROM targets WHERE tg_contacts != '[]'"
+        ).fetchone()[0]
+        total_with_contacts = conn.execute(
+            "SELECT COUNT(*) FROM targets WHERE tg_contacts != '[]' OR emails != '[]' OR phones != '[]'"
         ).fetchone()[0]
 
     report_path = BASE_DIR / "live_outage_leads_report.md"
@@ -217,13 +214,15 @@ def main() -> None:
         meta_by_domain=meta_by_domain,
         total_scanned=len(target_tuples),
         total_with_tg=total_with_tg,
+        total_with_contacts=total_with_contacts,
         elapsed_sec=elapsed,
         output_path=report_path,
+        source_stats=stats,
     )
     generate_vault_report(db=db, meta_by_domain=meta_by_domain, output_path=vault_path)
     print(
-        f"[4/4] Done in {elapsed:.1f}s! Confirmed real outages: {len(outages)} | "
-        f"Targets with cached TG handles: {total_with_tg} | Report: {report_path}"
+        f"[4/4] Done in {elapsed:.1f}s! Scanned: {len(target_tuples)} | Confirmed real outages: {len(outages)} | "
+        f"Cached TG handles: {total_with_tg} | Total with contacts: {total_with_contacts}"
     )
 
 

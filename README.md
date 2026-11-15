@@ -7,10 +7,14 @@ High-concurrency 7-Layer diagnostic radar that monitors hundreds/thousands of co
 ## ⚡ Architecture & 7-Layer Diagnostic Pipeline
 
 ```
-[1. Multi-Vertical Target Harvester]
+[1. 7-Source Massive Commercial Target Harvester (~3,000 Targets)]
   • E-Mon.cc (340+ direct crypto exchangers with USD reserves)
-  • BestChange (640+ exchangers with live status tracking)
-  • E-Commerce, Online Schools (GetCourse/Tilda) & High-Risk Payment Gateways
+  • Pro-Obmen.ru (290+ commercial crypto exchangers via /link/goexchange/<id> with RUB reserves)
+  • Kurs.Expert (335+ direct commercial crypto exchangers)
+  • BestChange.ru (640+ exchangers with live status tracking)
+  • RapidDNS Commercial Clusters (1,390+ InSales, 1C-Bitrix, Tilda stores & GetCourse online schools)
+  • URLScan.io Tech-Stack API (820+ active commercial stores, payment gateways & DDoS-Guard/Qrator clients)
+  • Curated High-Risk Payment Gateways, Digital Marketplaces & SaaS Infrastructure
                          │
                          ▼
 [2. Pre-Outage Contact & Tech-Stack Vault (SQLite sniper.db)]

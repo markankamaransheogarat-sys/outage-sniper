@@ -140,7 +140,7 @@ SOFT_500_SIGNATURES: List[Tuple[str, str, str]] = [
     ),
     (
         "DB_CONNECTION_CRASH",
-        r"Too many connections",
+        r"(?:SQLSTATE|mysqli?|PDOException|OperationalError|FATAL:|Warning:)[^\n]{0,90}Too many connections",
         "Переполнение пула коннектов к БД (Too many connections)",
     ),
     (
@@ -378,13 +378,15 @@ def resolve_fallback_contacts(
                 title_txt = (m_title.group(1) if m_title else "").lower()
                 desc_txt = re.sub(r"<[^>]+>", " ", m_desc.group(1) if m_desc else "")
                 combined = f"{title_txt} {desc_txt.lower()}"
-                # Confirm relevance: bio/title mentions domain, stem, slug, exchange, support, or obmen
-                if any(
+                # Strict relevance confirmation:
+                # Either the Telegram bio/title explicitly mentions the full domain/underscore-domain,
+                # OR it mentions a commercial/exchange/support keyword alongside the brand name.
+                has_exact_domain = (
+                    domain.lower() in combined or dom_underscore.lower() in combined
+                )
+                has_business_kw = any(
                     k in combined
                     for k in (
-                        domain.lower(),
-                        stem.lower(),
-                        slug.lower(),
                         "обмен",
                         "exchang",
                         "support",
@@ -392,8 +394,18 @@ def resolve_fallback_contacts(
                         "менеджер",
                         "manager",
                         "official",
+                        "официал",
                         "сервис",
+                        "крипт",
+                        "crypto",
+                        "касс",
+                        "оплат",
+                        "магазин",
                     )
+                )
+                if has_exact_domain or (
+                    has_business_kw
+                    and (stem.lower() in combined or slug.lower() in combined)
                 ):
                     tg_found.add(f"@{cand}")
                     for m_bio_tg in re.finditer(r"@([a-zA-Z0-9_]{4,32})", desc_txt):
@@ -552,6 +564,15 @@ def inspect_tls_certificate(domain: str, timeout: float = 5.0) -> CertForensics:
         if (
             days_left is not None and days_left < 0
         ) or "certificate has expired" in reason_msg.lower():
+            # Ignore ancient dummy certificates (>120 days old, e.g., 2016 SpaceWeb shared-hosting default cert)
+            if days_left is not None and days_left < -120.0:
+                return CertForensics(
+                    ok=True,
+                    days_left=days_left,
+                    not_after_iso=not_after_iso,
+                    issuer=issuer,
+                    subject_cn=subject_cn,
+                )
             exp_desc = (
                 f" ({not_after_iso}, просрочен на {abs(days_left):.1f} дн.)"
                 if days_left is not None
@@ -571,6 +592,30 @@ def inspect_tls_certificate(domain: str, timeout: float = 5.0) -> CertForensics:
             or "doesn't match" in reason_msg.lower()
             or "ip address mismatch" in reason_msg.lower()
         ):
+            # Ignore parked domains or default shared-hosting wildcard certs
+            parked_certs = (
+                "icedns.is",
+                "hostdns",
+                "sedoparking",
+                "parking",
+                "reg.ru",
+                "sweb.ru",
+                "beget.com",
+                "timeweb",
+                "tilda.ws",
+                "myinsales.ru",
+                "insales.ru",
+                "bitrix24",
+                "localhost",
+            )
+            if any(pk in subject_cn.lower() for pk in parked_certs):
+                return CertForensics(
+                    ok=True,
+                    days_left=days_left,
+                    not_after_iso=not_after_iso,
+                    issuer=issuer,
+                    subject_cn=subject_cn,
+                )
             return CertForensics(
                 ok=False,
                 error_code="SSL_HOSTNAME_MISMATCH",
@@ -701,8 +746,9 @@ def probe_domain(
     vertical: str = "commercial",
     cached_meta: Optional[dict] = None,
     partners: Optional[dict] = None,
-    timeout: float = 7.0,
+    timeout: float = 5.0,
     slug: str = "",
+    run_osint_fallback: bool = True,
 ) -> ProbeResult:
     """Executes the full 7-Layer diagnostic probe against a single commercial domain."""
     domain = normalize_domain(domain)
@@ -730,7 +776,7 @@ def probe_domain(
         res.fault_severity = "CRITICAL"
         res.fault_summary = f"Домен {domain} перестал резолвиться по DNS ({dns_err}) — слетели NS-записи или домен снят с делегирования"
         res.curl_evidence = f"$ host {domain} -> NXDOMAIN / SERVFAIL ({dns_err})"
-        if not res.tg_contacts:
+        if run_osint_fallback and not res.tg_contacts:
             fb = resolve_fallback_contacts(domain, slug=slug)
             res.tg_contacts = sorted(set(res.tg_contacts) | set(fb["tg_contacts"]))[:8]
             res.emails = sorted(set(res.emails) | set(fb["emails"]))[:5]
@@ -739,7 +785,7 @@ def probe_domain(
         return res
 
     # Layer 2: TLS Certificate Forensics
-    cert_info = inspect_tls_certificate(domain, timeout=min(timeout, 5.0))
+    cert_info = inspect_tls_certificate(domain, timeout=min(timeout, 3.8))
     res.ssl_days_left = cert_info.days_left
     res.ssl_not_after = cert_info.not_after_iso
     res.ssl_issuer = cert_info.issuer
@@ -782,16 +828,24 @@ def probe_domain(
         res.ad_pixels = sorted(set(res.ad_pixels) | set(extracted["ad_pixels"]))
         res.cms_stack = sorted(set(res.cms_stack) | set(extracted["cms_stack"]))
 
-        # If no TG handle on homepage, quickly check /contacts or /contact if site is up
+        # Smart 1-hop contact page discovery if no TG handle on homepage
         if not res.tg_contacts and res.http_status == 200:
-            for sub in ("/contacts", "/contact", "/contacts.html", "/rules", "/faq"):
+            m_contact = re.search(
+                r'href=["\'](/(?:contacts?|kontakty|support|feedback|help|o-nas|about)[a-zA-Z0-9_./-]*)["\']',
+                html_body,
+                re.IGNORECASE,
+            )
+            sub_candidates = []
+            if m_contact:
+                sub_candidates.append(m_contact.group(1))
+            elif vertical == "crypto_exchanger":
+                sub_candidates.append("/contacts")
+            for sub in sub_candidates[:1]:
                 try:
                     r_sub = session.get(
-                        f"https://{domain}{sub}", timeout=3.0, verify=False
+                        f"https://{domain}{sub}", timeout=2.5, verify=False
                     )
-                    if r_sub.status_code == 200 and (
-                        "t.me/" in r_sub.text or "telegram.me/" in r_sub.text
-                    ):
+                    if r_sub.status_code == 200:
                         sub_ext = extract_contacts_and_stack(r_sub.text, domain)
                         res.tg_contacts = sorted(
                             set(res.tg_contacts) | set(sub_ext["tg_contacts"])
@@ -799,8 +853,9 @@ def probe_domain(
                         res.emails = sorted(set(res.emails) | set(sub_ext["emails"]))[
                             :5
                         ]
-                        if res.tg_contacts:
-                            break
+                        res.phones = sorted(set(res.phones) | set(sub_ext["phones"]))[
+                            :5
+                        ]
                 except Exception:
                     pass
 
@@ -896,7 +951,7 @@ def probe_domain(
             res.fault_summary = cert_info.error_detail or "Сертификат скоро истекает"
             res.curl_evidence = f"$ openssl s_client -connect {domain}:443 -> notAfter={res.ssl_not_after} ({res.ssl_days_left} days left)"
 
-    if not res.healthy and not res.tg_contacts:
+    if run_osint_fallback and not res.healthy and not res.tg_contacts:
         fb = resolve_fallback_contacts(domain, slug=slug)
         res.tg_contacts = sorted(set(res.tg_contacts) | set(fb["tg_contacts"]))[:8]
         res.emails = sorted(set(res.emails) | set(fb["emails"]))[:5]
@@ -1025,6 +1080,175 @@ class OutageSniperDB:
                 "consecutive_failures": row["consecutive_failures"],
                 "state": row["state"],
             }
+
+    def get_all_cached_meta(self) -> Dict[str, dict]:
+        """Loads all cached target metadata in a single SQLite read for high-speed batch scanning."""
+        out: Dict[str, dict] = {}
+        with self._connect() as conn:
+            for row in conn.execute("SELECT * FROM targets").fetchall():
+                out[row["domain"]] = {
+                    "tg_contacts": json.loads(row["tg_contacts"] or "[]"),
+                    "emails": json.loads(row["emails"] or "[]"),
+                    "phones": json.loads(row["phones"] or "[]"),
+                    "payment_gateways": json.loads(row["payment_gateways"] or "[]"),
+                    "ad_pixels": json.loads(row["ad_pixels"] or "[]"),
+                    "cms_stack": json.loads(row["cms_stack"] or "[]"),
+                    "consecutive_failures": row["consecutive_failures"],
+                    "state": row["state"],
+                }
+        return out
+
+    def record_probes_batch(
+        self, results: List[ProbeResult], confirmed: bool = False
+    ) -> None:
+        """Writes hundreds/thousands of probe results in a single ACID transaction."""
+        if not results:
+            return
+        with self._connect() as conn:
+            existing_rows = {
+                r["domain"]: r
+                for r in conn.execute(
+                    "SELECT domain, consecutive_failures, last_healthy_at, tg_contacts, emails, phones, payment_gateways, ad_pixels, cms_stack FROM targets"
+                ).fetchall()
+            }
+            for res in results:
+                row = existing_rows.get(res.domain)
+                prev_failures = row["consecutive_failures"] if row else 0
+                last_healthy = row["last_healthy_at"] if row else None
+                if row:
+                    res.tg_contacts = sorted(
+                        set(json.loads(row["tg_contacts"] or "[]"))
+                        | set(res.tg_contacts)
+                    )[:8]
+                    res.emails = sorted(
+                        set(json.loads(row["emails"] or "[]")) | set(res.emails)
+                    )[:5]
+                    res.phones = sorted(
+                        set(json.loads(row["phones"] or "[]")) | set(res.phones)
+                    )[:5]
+                    res.payment_gateways = sorted(
+                        set(json.loads(row["payment_gateways"] or "[]"))
+                        | set(res.payment_gateways)
+                    )
+                    res.ad_pixels = sorted(
+                        set(json.loads(row["ad_pixels"] or "[]")) | set(res.ad_pixels)
+                    )
+                    res.cms_stack = sorted(
+                        set(json.loads(row["cms_stack"] or "[]")) | set(res.cms_stack)
+                    )
+
+                if res.healthy:
+                    new_failures = 0
+                    new_state = "HEALTHY"
+                    last_healthy = res.checked_at
+                else:
+                    new_failures = prev_failures + 1
+                    new_state = (
+                        "CONFIRMED_OUTAGE"
+                        if (confirmed or new_failures >= 2)
+                        else "SUSPECT"
+                    )
+
+                conn.execute(
+                    """
+                    INSERT INTO targets (
+                        domain, vertical, added_at, last_checked_at, last_healthy_at,
+                        consecutive_failures, state, fault_code, fault_summary,
+                        http_status, ssl_days_left, latency_ms, ip_address,
+                        tg_contacts, emails, phones, payment_gateways, ad_pixels, cms_stack,
+                        ev_score, pitch_message
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(domain) DO UPDATE SET
+                        last_checked_at = excluded.last_checked_at,
+                        last_healthy_at = excluded.last_healthy_at,
+                        consecutive_failures = excluded.consecutive_failures,
+                        state = excluded.state,
+                        fault_code = excluded.fault_code,
+                        fault_summary = excluded.fault_summary,
+                        http_status = excluded.http_status,
+                        ssl_days_left = excluded.ssl_days_left,
+                        latency_ms = excluded.latency_ms,
+                        ip_address = excluded.ip_address,
+                        tg_contacts = excluded.tg_contacts,
+                        emails = excluded.emails,
+                        phones = excluded.phones,
+                        payment_gateways = excluded.payment_gateways,
+                        ad_pixels = excluded.ad_pixels,
+                        cms_stack = excluded.cms_stack,
+                        ev_score = excluded.ev_score,
+                        pitch_message = excluded.pitch_message
+                    """,
+                    (
+                        res.domain,
+                        res.vertical,
+                        res.checked_at,
+                        res.checked_at,
+                        last_healthy,
+                        new_failures,
+                        new_state,
+                        res.fault_code,
+                        res.fault_summary,
+                        res.http_status,
+                        res.ssl_days_left,
+                        res.latency_ms,
+                        res.ip_address,
+                        json.dumps(res.tg_contacts, ensure_ascii=False),
+                        json.dumps(res.emails, ensure_ascii=False),
+                        json.dumps(res.phones, ensure_ascii=False),
+                        json.dumps(res.payment_gateways, ensure_ascii=False),
+                        json.dumps(res.ad_pixels, ensure_ascii=False),
+                        json.dumps(res.cms_stack, ensure_ascii=False),
+                        res.ev_score,
+                        res.pitch_message,
+                    ),
+                )
+                if res.healthy:
+                    conn.execute(
+                        "DELETE FROM incidents WHERE domain = ?", (res.domain,)
+                    )
+                elif new_state == "CONFIRMED_OUTAGE":
+                    conn.execute(
+                        """
+                        INSERT INTO incidents (
+                            domain, vertical, detected_at, confirmed_at,
+                            fault_code, fault_severity, fault_summary,
+                            http_status, ssl_days_left, ip_address, curl_evidence,
+                            tg_contacts, emails, phones, payment_gateways, ad_pixels,
+                            ev_score, pitch_message
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(domain, fault_code) DO UPDATE SET
+                            confirmed_at = excluded.confirmed_at,
+                            fault_summary = excluded.fault_summary,
+                            http_status = excluded.http_status,
+                            ssl_days_left = excluded.ssl_days_left,
+                            curl_evidence = excluded.curl_evidence,
+                            tg_contacts = excluded.tg_contacts,
+                            emails = excluded.emails,
+                            phones = excluded.phones,
+                            ev_score = excluded.ev_score,
+                            pitch_message = excluded.pitch_message
+                        """,
+                        (
+                            res.domain,
+                            res.vertical,
+                            res.checked_at,
+                            res.checked_at,
+                            res.fault_code,
+                            res.fault_severity,
+                            res.fault_summary,
+                            res.http_status,
+                            res.ssl_days_left,
+                            res.ip_address,
+                            res.curl_evidence,
+                            json.dumps(res.tg_contacts, ensure_ascii=False),
+                            json.dumps(res.emails, ensure_ascii=False),
+                            json.dumps(res.phones, ensure_ascii=False),
+                            json.dumps(res.payment_gateways, ensure_ascii=False),
+                            json.dumps(res.ad_pixels, ensure_ascii=False),
+                            res.ev_score,
+                            res.pitch_message,
+                        ),
+                    )
 
     def record_probe(self, res: ProbeResult, confirmed: bool = False) -> None:
         with self._connect() as conn:
@@ -1329,72 +1553,214 @@ def verify_multi_geo_checkhost(res: ProbeResult, partners: dict) -> ProbeResult:
     return res
 
 
+DETERMINISTIC_FAULT_CODES = {
+    "SSL_EXPIRED",
+    "SSL_EXPIRING_SOON",
+    "SSL_HOSTNAME_MISMATCH",
+    "SSL_CHAIN_BROKEN",
+    "CLOUDFLARE_520",
+    "CLOUDFLARE_521",
+    "CLOUDFLARE_522",
+    "CLOUDFLARE_523",
+    "CLOUDFLARE_524",
+    "CLOUDFLARE_525",
+    "CLOUDFLARE_526",
+    "HTTP_500",
+    "HTTP_502",
+    "HTTP_503",
+    "HTTP_504",
+    "HOSTING_SUSPENDED",
+    "DOMAIN_EXPIRED_PARKED",
+    "DB_CONNECTION_CRASH",
+    "BITRIX_DB_CRASH",
+    "MYSQL_FATAL_CRASH",
+    "POSTGRES_FATAL_CRASH",
+    "REDIS_CRASH",
+    "PHP_FATAL_CRASH",
+    "NEXTJS_RUNTIME_CRASH",
+    "LARAVEL_SYMFONY_CRASH",
+}
+
+
 def run_double_tap_scan(
     db: OutageSniperDB,
     targets: List[Tuple[str, str]],
-    workers: int = 25,
-    double_tap_delay: float = 2.0,
+    workers: int = 75,
+    double_tap_delay: float = 1.0,
     slug_map: Optional[Dict[str, str]] = None,
+    max_checkhost_verifications: int = 28,
 ) -> List[ProbeResult]:
     """
-    Scans all targets concurrently with ThreadPoolExecutor.
-    Any target that fails Probe #1 is re-probed after `double_tap_delay` seconds (Double-Tap Verification)
-    + Multi-Geo verified via check-host.net (RU + EU nodes) to eliminate DDoS-Guard subnet false positives.
+    Scans thousands of commercial targets concurrently with ThreadPoolExecutor.
+    - Stage 1: High-concurrency 7-Layer probe across all targets (with single-read SQLite cache).
+    - Stage 2: Double-Tap re-verification + Multi-Geo check-host.net validation (RU + EU nodes)
+      to eliminate DDoS-Guard/Qrator/Geo-IP false positives while confirming real HTTP 5xx,
+      Cloudflare 52x, SSL expired/expiring, and DB/application crashes.
     """
     partners = load_partners()
     slug_map = slug_map or {}
+    all_cached_meta = db.get_all_cached_meta()
     confirmed_outages: List[ProbeResult] = []
+    healthy_batch: List[ProbeResult] = []
     suspects: List[Tuple[str, str, ProbeResult]] = []
 
     def _worker(item: Tuple[str, str]) -> Tuple[str, str, ProbeResult]:
         dom, vert = item
         dom = normalize_domain(dom)
-        meta = db.get_cached_meta(dom)
+        meta = all_cached_meta.get(dom, {})
         res = probe_domain(
-            dom, vert, cached_meta=meta, partners=partners, slug=slug_map.get(dom, "")
+            dom,
+            vert,
+            cached_meta=meta,
+            partners=partners,
+            timeout=4.5,
+            slug=slug_map.get(dom, ""),
+            run_osint_fallback=False,
         )
         return (dom, vert, res)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for dom, vert, res in pool.map(_worker, targets):
             if res.healthy:
-                db.record_probe(res, confirmed=False)
+                healthy_batch.append(res)
             else:
                 suspects.append((dom, vert, res))
+
+    # Batch-write all healthy results in 1 transaction
+    db.record_probes_batch(healthy_batch, confirmed=False)
 
     if suspects:
         if double_tap_delay > 0:
             time.sleep(double_tap_delay)
 
-        def _reverify(item: Tuple[str, str, ProbeResult]) -> ProbeResult:
-            dom, vert, first_res = item
-            meta = db.get_cached_meta(dom)
+        # Prioritize suspects for Multi-Geo check-host.net verification:
+        # 1. Targets with cached/extracted Telegram contacts or catalog slug
+        # 2. Deterministic server/SSL faults
+        def _suspect_priority(
+            item: Tuple[str, str, ProbeResult],
+        ) -> Tuple[int, int, str]:
+            dom, vert, r = item
+            has_tg = 1 if r.tg_contacts else 0
+            in_catalog = 1 if dom in slug_map else 0
+            is_det = 1 if r.fault_code in DETERMINISTIC_FAULT_CODES else 0
+            return (-(has_tg * 4 + in_catalog * 2 + is_det), -r.ev_score, dom)
+
+        suspects.sort(key=_suspect_priority)
+
+        # Filter out low-value uncataloged DNS_NXDOMAIN or parked shared-hosting SSL mismatches without contacts
+        filtered_suspects: List[Tuple[str, str, ProbeResult, bool]] = []
+        reverified_results: List[ProbeResult] = []
+        checkhost_used = 0
+        for dom, vert, r in suspects:
+            is_det = r.fault_code in DETERMINISTIC_FAULT_CODES
+            has_real_contact = bool(
+                r.tg_contacts
+                or r.phones
+                or [e for e in r.emails if not e.startswith("support@")]
+            )
+            has_tg_or_cat = bool(r.tg_contacts or dom in slug_map)
+
+            if r.fault_code == "DNS_NXDOMAIN_OR_SERVFAIL":
+                # Keep DNS failures only for cataloged exchangers or targets with cached contacts
+                if has_tg_or_cat:
+                    filtered_suspects.append((dom, vert, r, False))
+                continue
+
+            if r.fault_code in (
+                "SSL_HOSTNAME_MISMATCH",
+                "SSL_CHAIN_BROKEN",
+                "DOMAIN_EXPIRED_PARKED",
+                "HOSTING_SUSPENDED",
+            ) and not (has_tg_or_cat or has_real_contact):
+                # Skip unconfigured/abandoned shared-hosting domains that have zero contacts
+                continue
+
+            if is_det:
+                # Deterministic HTTP 5xx / Cloudflare 52x / SSL / Soft-500 crash
+                use_ch = bool(
+                    (r.tg_contacts or dom in slug_map)
+                    and r.fault_code != "SSL_EXPIRING_SOON"
+                    and checkhost_used < max_checkhost_verifications
+                )
+                if use_ch:
+                    checkhost_used += 1
+                filtered_suspects.append((dom, vert, r, use_ch))
+            else:
+                # Network-level timeout / reset / connection error:
+                # MUST be verified via check-host.net Multi-Geo to prevent DDoS-Guard / Geo-IP false positives!
+                if has_tg_or_cat and checkhost_used < max_checkhost_verifications:
+                    checkhost_used += 1
+                    filtered_suspects.append((dom, vert, r, True))
+                else:
+                    # Mark unverified timeout as subnet-filtered healthy so zero false positives leak
+                    r.healthy = True
+                    r.fault_code = "OK"
+                    r.fault_severity = "NONE"
+                    r.fault_summary = (
+                        "Фильтрация зарубежной подсети (пропущено без Multi-Geo)"
+                    )
+                    r.ev_score = 0
+                    r.pitch_message = ""
+                    reverified_results.append(r)
+
+        def _reverify(item: Tuple[str, str, ProbeResult, bool]) -> ProbeResult:
+            dom, vert, first_res, run_checkhost = item
+            meta = dict(all_cached_meta.get(dom, {}))
             meta["tg_contacts"] = sorted(
                 set(meta.get("tg_contacts", [])) | set(first_res.tg_contacts)
             )
             meta["emails"] = sorted(set(meta.get("emails", [])) | set(first_res.emails))
+            meta["phones"] = sorted(set(meta.get("phones", [])) | set(first_res.phones))
             second_res = probe_domain(
                 dom,
                 vert,
                 cached_meta=meta,
                 partners=partners,
+                timeout=5.5,
                 slug=slug_map.get(dom, ""),
+                run_osint_fallback=False,
             )
-            if not second_res.healthy:
+            if not second_res.healthy and run_checkhost:
                 second_res = verify_multi_geo_checkhost(second_res, partners)
-            if not second_res.healthy:
-                db.record_probe(second_res, confirmed=True)
-                return second_res
-            else:
-                db.record_probe(second_res, confirmed=False)
-                return second_res
+            if not second_res.healthy and not second_res.tg_contacts:
+                # Run active OSINT contact resolver for confirmed outages
+                fb = resolve_fallback_contacts(
+                    dom, slug=slug_map.get(dom, ""), timeout=2.5
+                )
+                second_res.tg_contacts = sorted(
+                    set(second_res.tg_contacts) | set(fb["tg_contacts"])
+                )[:8]
+                second_res.emails = sorted(set(second_res.emails) | set(fb["emails"]))[
+                    :5
+                ]
+                second_res.ev_score = compute_ev_score(second_res)
+                second_res.pitch_message = build_pitch_message(second_res, partners)
+            return second_res
 
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(4, len(suspects))
+            max_workers=min(10, max(1, len(filtered_suspects)))
         ) as pool2:
-            for rev_res in pool2.map(_reverify, suspects):
+            for rev_res in pool2.map(_reverify, filtered_suspects):
+                # If DNS is completely dead (NXDOMAIN), support@<domain> cannot receive mail — require a Telegram handle
+                if (
+                    not rev_res.healthy
+                    and rev_res.fault_code == "DNS_NXDOMAIN_OR_SERVFAIL"
+                    and not rev_res.tg_contacts
+                ):
+                    rev_res.healthy = True
+                    rev_res.fault_code = "OK"
+                    rev_res.fault_severity = "NONE"
+                    rev_res.fault_summary = (
+                        "Домен снят с делегирования (без активного TG)"
+                    )
+                    rev_res.ev_score = 0
+                    rev_res.pitch_message = ""
+                reverified_results.append(rev_res)
                 if not rev_res.healthy:
                     confirmed_outages.append(rev_res)
+
+        # Persist all reverified results in batch
+        db.record_probes_batch(reverified_results, confirmed=True)
 
     confirmed_outages.sort(key=lambda x: (-x.ev_score, x.domain))
     return confirmed_outages
