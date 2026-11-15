@@ -228,6 +228,7 @@ class ProbeResult:
     ssl_issuer: Optional[str] = None
     curl_evidence: str = ""
     tg_contacts: List[str] = field(default_factory=list)
+    vk_contacts: List[str] = field(default_factory=list)
     emails: List[str] = field(default_factory=list)
     phones: List[str] = field(default_factory=list)
     payment_gateways: List[str] = field(default_factory=list)
@@ -265,6 +266,33 @@ def extract_contacts_and_stack(html: str, domain: str = "") -> Dict[str, List[st
             "joinchat"
         ):
             tg_set.add(f"@{handle}")
+
+    # VK links (vk.com/<slug>, vk.ru/<slug>)
+    vk_set = set()
+    vk_ignored = {
+        "share.php",
+        "rtrg",
+        "video",
+        "photo",
+        "wall",
+        "app",
+        "dev",
+        "about",
+        "support",
+        "login",
+        "feed",
+        "im",
+    }
+    for m in re.finditer(
+        r"https?://(?:www\.|m\.)?(?:vk\.com|vk\.ru)/([a-zA-Z0-9_.]{3,40})",
+        html,
+        re.IGNORECASE,
+    ):
+        vk_slug = m.group(1).strip("/")
+        if vk_slug.lower() not in vk_ignored and not vk_slug.lower().startswith(
+            ("share", "widget", "js")
+        ):
+            vk_set.add(f"https://vk.com/{vk_slug}")
 
     # Emails
     email_set = set()
@@ -326,6 +354,7 @@ def extract_contacts_and_stack(html: str, domain: str = "") -> Dict[str, List[st
 
     return {
         "tg_contacts": sorted(tg_set, key=tg_priority)[:8],
+        "vk_contacts": sorted(vk_set)[:4],
         "emails": sorted(email_set)[:5],
         "phones": sorted(phone_set)[:5],
         "payment_gateways": sorted(gateways),
@@ -757,6 +786,7 @@ def probe_domain(
 
     if cached_meta:
         res.tg_contacts = list(cached_meta.get("tg_contacts", []))
+        res.vk_contacts = list(cached_meta.get("vk_contacts", []))
         res.emails = list(cached_meta.get("emails", []))
         res.phones = list(cached_meta.get("phones", []))
         res.payment_gateways = list(cached_meta.get("payment_gateways", []))
@@ -820,6 +850,9 @@ def probe_domain(
         res.tg_contacts = sorted(set(res.tg_contacts) | set(extracted["tg_contacts"]))[
             :8
         ]
+        res.vk_contacts = sorted(
+            set(res.vk_contacts) | set(extracted.get("vk_contacts", []))
+        )[:4]
         res.emails = sorted(set(res.emails) | set(extracted["emails"]))[:5]
         res.phones = sorted(set(res.phones) | set(extracted["phones"]))[:5]
         res.payment_gateways = sorted(
@@ -850,6 +883,9 @@ def probe_domain(
                         res.tg_contacts = sorted(
                             set(res.tg_contacts) | set(sub_ext["tg_contacts"])
                         )[:8]
+                        res.vk_contacts = sorted(
+                            set(res.vk_contacts) | set(sub_ext.get("vk_contacts", []))
+                        )[:4]
                         res.emails = sorted(set(res.emails) | set(sub_ext["emails"]))[
                             :5
                         ]
@@ -992,6 +1028,7 @@ class OutageSniperDB:
                     latency_ms INTEGER DEFAULT 0,
                     ip_address TEXT DEFAULT '',
                     tg_contacts TEXT NOT NULL DEFAULT '[]',
+                    vk_contacts TEXT NOT NULL DEFAULT '[]',
                     emails TEXT NOT NULL DEFAULT '[]',
                     phones TEXT NOT NULL DEFAULT '[]',
                     payment_gateways TEXT NOT NULL DEFAULT '[]',
@@ -1015,6 +1052,7 @@ class OutageSniperDB:
                     ip_address TEXT,
                     curl_evidence TEXT,
                     tg_contacts TEXT,
+                    vk_contacts TEXT,
                     emails TEXT,
                     phones TEXT,
                     payment_gateways TEXT,
@@ -1025,6 +1063,15 @@ class OutageSniperDB:
                 );
                 """
             )
+            for tbl in ("targets", "incidents"):
+                cols = {
+                    r["name"]
+                    for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+                }
+                if "vk_contacts" not in cols:
+                    conn.execute(
+                        f"ALTER TABLE {tbl} ADD COLUMN vk_contacts TEXT NOT NULL DEFAULT '[]'"
+                    )
 
     def upsert_targets(
         self,
@@ -1072,6 +1119,9 @@ class OutageSniperDB:
                 return {}
             return {
                 "tg_contacts": json.loads(row["tg_contacts"] or "[]"),
+                "vk_contacts": json.loads(row["vk_contacts"] or "[]")
+                if "vk_contacts" in row.keys()
+                else [],
                 "emails": json.loads(row["emails"] or "[]"),
                 "phones": json.loads(row["phones"] or "[]"),
                 "payment_gateways": json.loads(row["payment_gateways"] or "[]"),
@@ -1088,6 +1138,9 @@ class OutageSniperDB:
             for row in conn.execute("SELECT * FROM targets").fetchall():
                 out[row["domain"]] = {
                     "tg_contacts": json.loads(row["tg_contacts"] or "[]"),
+                    "vk_contacts": json.loads(row["vk_contacts"] or "[]")
+                    if "vk_contacts" in row.keys()
+                    else [],
                     "emails": json.loads(row["emails"] or "[]"),
                     "phones": json.loads(row["phones"] or "[]"),
                     "payment_gateways": json.loads(row["payment_gateways"] or "[]"),
@@ -1108,7 +1161,7 @@ class OutageSniperDB:
             existing_rows = {
                 r["domain"]: r
                 for r in conn.execute(
-                    "SELECT domain, consecutive_failures, last_healthy_at, tg_contacts, emails, phones, payment_gateways, ad_pixels, cms_stack FROM targets"
+                    "SELECT domain, consecutive_failures, last_healthy_at, tg_contacts, vk_contacts, emails, phones, payment_gateways, ad_pixels, cms_stack FROM targets"
                 ).fetchall()
             }
             for res in results:
@@ -1120,6 +1173,10 @@ class OutageSniperDB:
                         set(json.loads(row["tg_contacts"] or "[]"))
                         | set(res.tg_contacts)
                     )[:8]
+                    res.vk_contacts = sorted(
+                        set(json.loads(row["vk_contacts"] or "[]"))
+                        | set(res.vk_contacts)
+                    )[:4]
                     res.emails = sorted(
                         set(json.loads(row["emails"] or "[]")) | set(res.emails)
                     )[:5]
@@ -1155,9 +1212,9 @@ class OutageSniperDB:
                         domain, vertical, added_at, last_checked_at, last_healthy_at,
                         consecutive_failures, state, fault_code, fault_summary,
                         http_status, ssl_days_left, latency_ms, ip_address,
-                        tg_contacts, emails, phones, payment_gateways, ad_pixels, cms_stack,
+                        tg_contacts, vk_contacts, emails, phones, payment_gateways, ad_pixels, cms_stack,
                         ev_score, pitch_message
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(domain) DO UPDATE SET
                         last_checked_at = excluded.last_checked_at,
                         last_healthy_at = excluded.last_healthy_at,
@@ -1170,6 +1227,7 @@ class OutageSniperDB:
                         latency_ms = excluded.latency_ms,
                         ip_address = excluded.ip_address,
                         tg_contacts = excluded.tg_contacts,
+                        vk_contacts = excluded.vk_contacts,
                         emails = excluded.emails,
                         phones = excluded.phones,
                         payment_gateways = excluded.payment_gateways,
@@ -1193,6 +1251,7 @@ class OutageSniperDB:
                         res.latency_ms,
                         res.ip_address,
                         json.dumps(res.tg_contacts, ensure_ascii=False),
+                        json.dumps(res.vk_contacts, ensure_ascii=False),
                         json.dumps(res.emails, ensure_ascii=False),
                         json.dumps(res.phones, ensure_ascii=False),
                         json.dumps(res.payment_gateways, ensure_ascii=False),
@@ -1213,9 +1272,9 @@ class OutageSniperDB:
                             domain, vertical, detected_at, confirmed_at,
                             fault_code, fault_severity, fault_summary,
                             http_status, ssl_days_left, ip_address, curl_evidence,
-                            tg_contacts, emails, phones, payment_gateways, ad_pixels,
+                            tg_contacts, vk_contacts, emails, phones, payment_gateways, ad_pixels,
                             ev_score, pitch_message
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(domain, fault_code) DO UPDATE SET
                             confirmed_at = excluded.confirmed_at,
                             fault_summary = excluded.fault_summary,
@@ -1223,6 +1282,7 @@ class OutageSniperDB:
                             ssl_days_left = excluded.ssl_days_left,
                             curl_evidence = excluded.curl_evidence,
                             tg_contacts = excluded.tg_contacts,
+                            vk_contacts = excluded.vk_contacts,
                             emails = excluded.emails,
                             phones = excluded.phones,
                             ev_score = excluded.ev_score,
@@ -1241,6 +1301,7 @@ class OutageSniperDB:
                             res.ip_address,
                             res.curl_evidence,
                             json.dumps(res.tg_contacts, ensure_ascii=False),
+                            json.dumps(res.vk_contacts, ensure_ascii=False),
                             json.dumps(res.emails, ensure_ascii=False),
                             json.dumps(res.phones, ensure_ascii=False),
                             json.dumps(res.payment_gateways, ensure_ascii=False),
