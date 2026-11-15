@@ -1,0 +1,31 @@
+{
+  "devops_sla": {
+    "service_name": "Срочный DevOps-фикс под ключ (15–20 мин)",
+    "price_rub": "15 000 – 35 000 ₽ (оплата строго по факту восстановления)",
+    "retainer_rub": "7 500 ₽/мес (24/7 мониторинг кассы, SSL и РКН-доступности с авто-переключением)",
+    "engineer_tg": "@amadeus1827"
+  },
+  "proxy_network": {
+    "name": "Чистые выделенные IPv4/IPv6 и Резидентские Прокси (Proxy6)",
+    "url": "https://proxy6.net/?r=1089082",
+    "promo_code": "BESTPROXY",
+    "discount": "5%",
+    "pitch_line": "Готовые чистые IPv4/резидентские прокси для обхода блокировок API и платёжных шлюзов (-5% по коду BESTPROXY): https://proxy6.net/?r=1089082"
+  },
+  "payment_backup": {
+    "name": "Резервный платёжный шлюз & Виртуальные карты Visa/MC (WantToPay)",
+    "url": "https://telegram.me/WantToPayBot?start=w17851188--DF03B",
+    "pitch_line": "Моментальный выпуск карт Visa/Mastercard для оплаты зарубежных серверов Cloudflare/Hetzner/AWS и подписок в Telegram: https://telegram.me/WantToPayBot?start=w17851188--DF03B"
+  },
+  "vpn_tunnel": {
+    "name": "Резервный защищённый канал связи (HitVPN)",
+    "url": "https://t.me/hiitvpnbbot?start=ref3jCyU0Yi",
+    "pitch_line": "Быстрый канал для доступа к заблокированным админкам и зарубежным панелям управления: https://t.me/hiitvpnbbot?start=ref3jCyU0Yi"
+  },
+  "crypto_liquidity": {
+    "name": "Крипто-шлюз и ликвидность (Bybit Partner)",
+    "url": "https://www.bybit.com/invite?ref=VLP1RRR&medium=referral&utm_campaign=evergreen&share_to=link",
+    "promo_code": "VLP1RRR",
+    "pitch_line": "Резервный мерчант-аккаунт и P2P-ликвидность с бонусом до $30,000 (код VLP1RRR): https://www.bybit.com/invite?ref=VLP1RRR"
+  }
+}
